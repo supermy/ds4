@@ -39,6 +39,19 @@
 #ifndef DS4_NO_METAL
 #include "ds4_metal.h"
 #endif
+#ifdef DS4_HAS_TILELANG
+#include "ds4_tl_kernels.h"
+#endif
+#ifdef DS4_HAS_EXPERT_GPU
+#include "ds4_expert_gpu.h"
+#include "ds4_gpu_weights.h"
+#endif
+#ifdef DS4_HAS_EXPERT_FP4
+#include "ds4_expert_fp4_gpu.h"
+#ifdef DS4_HAS_SPARSE_ATTN
+#include "ds4_sparse_attn_gpu.h"
+#endif
+#endif
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
@@ -612,6 +625,24 @@ typedef struct {
 static ds4_thread_pool g_pool;
 static __thread int g_parallel_depth;
 static uint32_t g_requested_threads;
+
+#ifdef DS4_HAS_EXPERT_GPU
+static ds4_expert_gpu_ctx *g_expert_gpu;
+#endif
+#ifdef DS4_HAS_GPU_WEIGHTS
+static ds4_gpu_weights_ctx *g_gpu_weights;
+#endif
+#ifdef DS4_HAS_EXPERT_FP4
+static ds4_expert_official_ctx *g_expert_official;
+#endif
+#ifdef DS4_HAS_TILELANG
+static ds4_tl_kernels *g_tl_kernels;
+static ds4_fp8_gemm_ctx g_fp8_gemm;
+static int g_fp8_current_layer;
+#endif
+#ifdef DS4_HAS_SPARSE_ATTN
+static ds4_sparse_attn_ctx g_sparse_attn;
+#endif
 
 static void *ds4_worker_main(void *arg) {
     const uint32_t tid = (uint32_t)(uintptr_t)arg;
@@ -4505,6 +4536,22 @@ static void layer_q_projection_with_lora_one_decode_scratch(
         ds4_cpu_decode_scratch  * scratch) {
     const float *q_a_norm = tensor_data(model, layer->attn_q_a_norm);
 
+#ifdef DS4_HAS_TILELANG
+    if (g_fp8_gemm.bufs_ready && getenv("DS4_FP8_GEMM") != NULL && g_gpu_weights) {
+        void *w_q_a = ds4_gpu_weights_find_layer(g_gpu_weights, g_fp8_current_layer, "attn.wq_a.weight");
+        void *w_q_a_s = ds4_gpu_weights_find_layer(g_gpu_weights, g_fp8_current_layer, "attn.wq_a.scale");
+        void *w_q_b = ds4_gpu_weights_find_layer(g_gpu_weights, g_fp8_current_layer, "attn.wq_b.weight");
+        void *w_q_b_s = ds4_gpu_weights_find_layer(g_gpu_weights, g_fp8_current_layer, "attn.wq_b.scale");
+        if (w_q_a && w_q_a_s && w_q_b && w_q_b_s &&
+            ds4_fp8_gemm_matvec(&g_fp8_gemm, scratch->qr, norm, 4096, 1024, w_q_a, w_q_a_s, g_tl_kernels->fp8_gemm_q_a)) {
+            rms_norm_weight(qr_norm, scratch->qr, q_a_norm, 1024, DS4_RMS_EPS);
+            if (ds4_fp8_gemm_matvec(&g_fp8_gemm, q, qr_norm, 1024, 32768, w_q_b, w_q_b_s, g_tl_kernels->fp8_gemm_q_b)) {
+                head_rms_norm_inplace(q, DS4_N_HEAD, DS4_N_HEAD_DIM, DS4_RMS_EPS);
+                return;
+            }
+        }
+    }
+#endif
     matvec_q8_0_decode_scratch(scratch->qr, model, layer->attn_q_a, norm, scratch);
     rms_norm_weight(qr_norm, scratch->qr, q_a_norm, 1024, DS4_RMS_EPS);
     matvec_q8_0_decode_scratch(q, model, layer->attn_q_b, qr_norm, scratch);
@@ -4519,6 +4566,17 @@ static void layer_kv_projection_normed_one_decode_scratch(
         ds4_cpu_decode_scratch  * scratch) {
     const float *kv_norm = tensor_data(model, layer->attn_kv_a_norm);
 
+#ifdef DS4_HAS_TILELANG
+    if (g_fp8_gemm.bufs_ready && getenv("DS4_FP8_GEMM") != NULL && g_gpu_weights) {
+        void *w_kv = ds4_gpu_weights_find_layer(g_gpu_weights, g_fp8_current_layer, "attn.wkv.weight");
+        void *w_kv_s = ds4_gpu_weights_find_layer(g_gpu_weights, g_fp8_current_layer, "attn.wkv.scale");
+        if (w_kv && w_kv_s &&
+            ds4_fp8_gemm_matvec(&g_fp8_gemm, scratch->kv_raw, normed, 4096, 512, w_kv, w_kv_s, g_tl_kernels->fp8_gemm_kv)) {
+            rms_norm_weight(kv, scratch->kv_raw, kv_norm, DS4_N_HEAD_DIM, DS4_RMS_EPS);
+            return;
+        }
+    }
+#endif
     matvec_q8_0_decode_scratch(scratch->kv_raw, model, layer->attn_kv, normed, scratch);
     rms_norm_weight(kv, scratch->kv_raw, kv_norm, DS4_N_HEAD_DIM, DS4_RMS_EPS);
 }
@@ -4825,6 +4883,27 @@ static void layer_grouped_out_one_decode_scratch(
     const uint32_t group_dim = DS4_N_HEAD_DIM * group_heads;
     const uint32_t rank = 1024;
 
+#ifdef DS4_HAS_TILELANG
+    if (g_fp8_gemm.bufs_ready && getenv("DS4_FP8_GEMM") != NULL && g_gpu_weights) {
+        void *w_oa = ds4_gpu_weights_find_layer(g_gpu_weights, g_fp8_current_layer, "attn.wo_a.weight");
+        void *w_oa_s = ds4_gpu_weights_find_layer(g_gpu_weights, g_fp8_current_layer, "attn.wo_a.scale");
+        void *w_ob = ds4_gpu_weights_find_layer(g_gpu_weights, g_fp8_current_layer, "attn.wo_b.weight");
+        void *w_ob_s = ds4_gpu_weights_find_layer(g_gpu_weights, g_fp8_current_layer, "attn.wo_b.scale");
+        if (w_oa && w_oa_s && w_ob && w_ob_s) {
+            memset(scratch->attn_low, 0, (size_t)n_groups * rank * sizeof(scratch->attn_low[0]));
+            bool ok = true;
+            for (uint32_t g = 0; g < n_groups && ok; g++) {
+                ok = ds4_fp8_gemm_matvec(&g_fp8_gemm, scratch->attn_low + g * rank,
+                                     heads + g * group_dim, group_dim, rank,
+                                     w_oa, w_oa_s, g_tl_kernels->fp8_gemm_output_a);
+            }
+            if (ok && ds4_fp8_gemm_matvec(&g_fp8_gemm, out, scratch->attn_low, rank * n_groups, 4096,
+                                       w_ob, w_ob_s, g_tl_kernels->fp8_gemm_output_b)) {
+                return;
+            }
+        }
+    }
+#endif
     memset(scratch->attn_low, 0, (size_t)n_groups * rank * sizeof(scratch->attn_low[0]));
     matvec_q8_0_grouped_rows_decode_scratch(scratch->attn_low, model, layer->attn_output_a,
                                             heads, n_groups, group_dim, rank, scratch);
@@ -4924,6 +5003,28 @@ static void layer_shared_ffn_one_decode_scratch(
         ds4_die("shared expert gate/up tensors do not share a Q8_0 input layout");
     }
 
+#ifdef DS4_HAS_TILELANG
+    if (g_fp8_gemm.bufs_ready && getenv("DS4_FP8_GEMM") != NULL && g_gpu_weights) {
+        int il = g_fp8_current_layer;
+        void *w_gate = ds4_gpu_weights_find_layer(g_gpu_weights, il, "ffn.shared_experts.w1.weight");
+        void *w_gate_s = ds4_gpu_weights_find_layer(g_gpu_weights, il, "ffn.shared_experts.w1.scale");
+        void *w_up = ds4_gpu_weights_find_layer(g_gpu_weights, il, "ffn.shared_experts.w3.weight");
+        void *w_up_s = ds4_gpu_weights_find_layer(g_gpu_weights, il, "ffn.shared_experts.w3.scale");
+        void *w_down = ds4_gpu_weights_find_layer(g_gpu_weights, il, "ffn.shared_experts.w2.weight");
+        void *w_down_s = ds4_gpu_weights_find_layer(g_gpu_weights, il, "ffn.shared_experts.w2.scale");
+        if (w_gate && w_gate_s && w_up && w_up_s && w_down && w_down_s) {
+            bool ok = true;
+            ok = ok && ds4_fp8_gemm_matvec(&g_fp8_gemm, scratch->shared_gate, x, 4096, 2048, w_gate, w_gate_s, g_tl_kernels->fp8_gemm_se_gate);
+            ok = ok && ds4_fp8_gemm_matvec(&g_fp8_gemm, scratch->shared_up, x, 4096, 2048, w_up, w_up_s, g_tl_kernels->fp8_gemm_se_up);
+            if (ok) {
+                swiglu(scratch->shared_mid, scratch->shared_gate, scratch->shared_up, DS4_N_FF_EXP);
+                if (ds4_fp8_gemm_matvec(&g_fp8_gemm, out, scratch->shared_mid, 2048, 4096, w_down, w_down_s, g_tl_kernels->fp8_gemm_se_down)) {
+                    return;
+                }
+            }
+        }
+    }
+#endif
     matvec_q8_0_pair_decode_scratch(scratch->shared_gate,
                                     scratch->shared_up,
                                     model,
@@ -5272,6 +5373,172 @@ static void layer_routed_moe_one_prealloc(
     (void)il;
 }
 
+#ifdef DS4_HAS_EXPERT_GPU
+static void layer_routed_moe_one_prealloc_gpu(
+        float             * out,
+        const ds4_model   * model,
+        const ds4_layer_weights * layer,
+        const float       * x,
+        uint32_t            il,
+        int                 token,
+        float               clamp,
+        float              * mid_all,
+        block_q8_K         * xq,
+        block_q8_K         * midq) {
+    int selected[DS4_N_EXPERT_USED];
+    float expert_weight[DS4_N_EXPERT_USED];
+    const uint64_t expert_in_dim = layer->ffn_gate_exps->dim[0];
+    const uint64_t down_in_dim = layer->ffn_down_exps->dim[0];
+
+    if (expert_in_dim % QK_K != 0) ds4_die("IQ2_XXS expert input is not QK_K aligned");
+    if (down_in_dim != DS4_N_FF_EXP || down_in_dim % QK_K != 0) ds4_die("Q2_K expert input has an unexpected layout");
+
+    memset(out, 0, (size_t)DS4_N_EMBD * sizeof(out[0]));
+    ds4_quantize_row_q8_K(x, xq, (int64_t)expert_in_dim);
+
+    if (layer->ffn_gate_tid2eid) {
+        layer_hash_selected_experts(selected, model, layer, token);
+        layer_hash_router_weights_one(expert_weight, model, layer, x, selected);
+    } else {
+        layer_topk_selected_experts(selected, expert_weight, model, layer, x);
+    }
+
+    ds4_expert_gpu_ctx *gpu = g_expert_gpu;
+    const int expert_n_blocks = (int)(expert_in_dim / QK_K);
+    const int down_n_blocks = (int)(down_in_dim / QK_K);
+
+    ds4_expert_upload_xq(gpu, xq, expert_n_blocks);
+
+    float *gate_buf = gpu->h_gate_buf;
+    float *up_buf   = gpu->h_up_buf;
+
+    for (int i = 0; i < DS4_N_EXPERT_USED; i++) {
+        const uint32_t expert = (uint32_t)selected[i];
+
+        uint64_t gate_in_dim, gate_out_dim, gate_row_bytes;
+        uint64_t up_in_dim, up_out_dim, up_row_bytes;
+        const uint8_t *gate_base = tensor_expert_bytes(model, layer->ffn_gate_exps, expert,
+                                                        &gate_in_dim, &gate_out_dim, &gate_row_bytes);
+        const uint8_t *up_base = tensor_expert_bytes(model, layer->ffn_up_exps, expert,
+                                                      &up_in_dim, &up_out_dim, &up_row_bytes);
+
+        ds4_expert_iq2_xxs_pair_dot_cached(gpu, gate_buf, up_buf,
+                                             gate_base, up_base,
+                                             gate_row_bytes, up_row_bytes,
+                                             expert_n_blocks, (int)gate_out_dim,
+                                             (int)il, (int)expert);
+
+        for (uint64_t j = 0; j < gate_out_dim; j++) {
+            float g = gate_buf[j];
+            float u = up_buf[j];
+            if (clamp > 1.0e-6f) {
+                if (g > clamp) g = clamp;
+                if (u > clamp) u = clamp;
+                if (u < -clamp) u = -clamp;
+            }
+            mid_all[(uint64_t)i * down_in_dim + j] = silu(g) * u * expert_weight[i];
+        }
+
+        ds4_quantize_row_q8_K(mid_all + (uint64_t)i * down_in_dim,
+                              midq + (uint64_t)i * (down_in_dim / QK_K),
+                              (int64_t)down_in_dim);
+    }
+
+    float *down_buf = gpu->h_down_buf;
+    for (int i = 0; i < DS4_N_EXPERT_USED; i++) {
+        const uint32_t expert = (uint32_t)selected[i];
+
+        uint64_t d_in_dim, d_out_dim, d_row_bytes;
+        const uint8_t *down_base = tensor_expert_bytes(model, layer->ffn_down_exps, expert,
+                                                        &d_in_dim, &d_out_dim, &d_row_bytes);
+
+        ds4_expert_upload_xq(gpu, midq + (uint64_t)i * down_n_blocks, down_n_blocks);
+        ds4_expert_q2_k_dot_cached(gpu, down_buf, down_base,
+                                    d_row_bytes, down_n_blocks, (int)d_out_dim,
+                                    (int)il, (int)expert);
+
+        for (uint64_t j = 0; j < d_out_dim; j++) {
+            out[j] += down_buf[j];
+        }
+    }
+
+    (void)il;
+}
+#endif
+
+static void layer_routed_moe_one_prealloc_dispatch(
+        float             * out,
+        const ds4_model   * model,
+        const ds4_layer_weights * layer,
+        const float       * x,
+        uint32_t            il,
+        int                 token,
+        float               clamp,
+        float              * mid_all,
+        block_q8_K         * xq,
+        block_q8_K         * midq) {
+#ifdef DS4_HAS_EXPERT_FP4
+    if (g_expert_official) {
+        int selected[DS4_N_EXPERT_USED];
+        float expert_weight[DS4_N_EXPERT_USED];
+        const uint64_t expert_in_dim = layer->ffn_gate_exps->dim[0];
+        const uint64_t expert_out_dim = layer->ffn_gate_exps->dim[1];
+        const uint64_t down_in_dim = layer->ffn_down_exps->dim[0];
+
+        memset(out, 0, (size_t)DS4_N_EMBD * sizeof(out[0]));
+
+        if (layer->ffn_gate_tid2eid) {
+            layer_hash_selected_experts(selected, model, layer, token);
+            layer_hash_router_weights_one(expert_weight, model, layer, x, selected);
+        } else {
+            layer_topk_selected_experts(selected, expert_weight, model, layer, x);
+        }
+
+        float *gate_buf = (float *)malloc(expert_out_dim * sizeof(float));
+        float *up_buf = (float *)malloc(expert_out_dim * sizeof(float));
+        float *down_buf = (float *)malloc(DS4_N_EMBD * sizeof(float));
+
+        for (int i = 0; i < DS4_N_EXPERT_USED; i++) {
+            const uint32_t expert = (uint32_t)selected[i];
+            ds4_expert_official_gate_up(g_expert_official, gate_buf, up_buf,
+                                        x, (int)expert_in_dim, (int)il, (int)expert);
+            for (uint64_t j = 0; j < expert_out_dim; j++) {
+                float g = gate_buf[j];
+                float u = up_buf[j];
+                if (clamp > 1.0e-6f) {
+                    if (g > clamp) g = clamp;
+                    if (u > clamp) u = clamp;
+                    if (u < -clamp) u = -clamp;
+                }
+                mid_all[(uint64_t)i * down_in_dim + j] = silu(g) * u * expert_weight[i];
+            }
+        }
+
+        for (int i = 0; i < DS4_N_EXPERT_USED; i++) {
+            const uint32_t expert = (uint32_t)selected[i];
+            float *mid = mid_all + (uint64_t)i * down_in_dim;
+            ds4_expert_official_down(g_expert_official, down_buf,
+                                mid, (int)down_in_dim, (int)il, (int)expert);
+            for (uint64_t j = 0; j < DS4_N_EMBD; j++) {
+                out[j] += down_buf[j];
+            }
+        }
+
+        free(gate_buf);
+        free(up_buf);
+        free(down_buf);
+        return;
+    }
+#endif
+#ifdef DS4_HAS_EXPERT_GPU
+    if (g_expert_gpu) {
+        layer_routed_moe_one_prealloc_gpu(out, model, layer, x, il, token, clamp, mid_all, xq, midq);
+        return;
+    }
+#endif
+    layer_routed_moe_one_prealloc(out, model, layer, x, il, token, clamp, mid_all, xq, midq);
+}
+
 /* Prefill MoE groups token/expert pairs by expert so each active expert's
  * rows are scanned once for the whole token batch. */
 static void layer_routed_moe_batch(
@@ -5434,6 +5701,9 @@ static void layer_ffn_one(
         bool                trace) {
     const uint32_t n_hc = DS4_N_HC;
     const bool profile = getenv("DS4_DECODE_PROFILE_DETAIL") != NULL;
+#ifdef DS4_HAS_TILELANG
+    g_fp8_current_layer = (int)il;
+#endif
     const double t_start = profile ? now_sec() : 0.0;
     double t_hc = 0.0;
     double t_norm = 0.0;
@@ -5561,7 +5831,7 @@ static void layer_ffn_one_decode_scratch(
     if (profile) t_norm = now_sec() - t0;
 
     t0 = profile ? now_sec() : 0.0;
-    layer_routed_moe_one_prealloc(scratch->ffn_moe,
+    layer_routed_moe_one_prealloc_dispatch(scratch->ffn_moe,
                                   model,
                                   layer,
                                   scratch->ffn_norm,
@@ -5670,7 +5940,7 @@ static void routed_moe_tokens_worker(void *vctx, uint64_t t0, uint64_t t1) {
     block_q8_K *routed_midq = xmalloc((size_t)DS4_N_EXPERT_USED * (ctx->down_in_dim / QK_K) * sizeof(routed_midq[0]));
 
     for (uint64_t t = t0; t < t1; t++) {
-        layer_routed_moe_one_prealloc(ctx->moe + t * DS4_N_EMBD,
+        layer_routed_moe_one_prealloc_dispatch(ctx->moe + t * DS4_N_EMBD,
                                       ctx->model,
                                       ctx->layer,
                                       ctx->norm + t * DS4_N_EMBD,
@@ -5760,7 +6030,7 @@ static void layer_ffn_shared_batch(
         layer_routed_moe_tokens_parallel(moe, model, layer, norm, token_ids, n_tok, il);
     } else {
         for (uint32_t t = 0; t < n_tok; t++) {
-            layer_routed_moe_one_prealloc(moe + (uint64_t)t * DS4_N_EMBD,
+            layer_routed_moe_one_prealloc_dispatch(moe + (uint64_t)t * DS4_N_EMBD,
                                           model,
                                           layer,
                                           norm + (uint64_t)t * DS4_N_EMBD,
@@ -7323,6 +7593,17 @@ static void layer_forward_raw_swa_one(
     }
 
     t0 = profile ? now_sec() : 0.0;
+#ifdef DS4_HAS_SPARSE_ATTN
+    if (g_sparse_attn.initialized && getenv("DS4_SPARSE_ATTN") != NULL) {
+        const float *sinks = tensor_data(model, layer->attn_sinks);
+        ds4_sparse_attn_decode(&g_sparse_attn, scratch->heads,
+                                scratch->q,
+                                cache->raw_kv, cache->n_raw,
+                                cache->attn_comp_kv, cache->n_comp,
+                                comp_allowed,
+                                sinks, il);
+    } else
+#endif
     if (ratio != 0) {
         layer_attention_mixed_one_decode_scratch(scratch->heads, model, layer, scratch->q,
                                                  cache->raw_kv, cache->n_raw,
@@ -7721,6 +8002,26 @@ static void output_logits_one_decode_scratch(
     rms_norm_weight(scratch->output_norm, scratch->output_embd,
                     tensor_data(model, weights->output_norm),
                     DS4_N_EMBD, DS4_RMS_EPS);
+#ifdef DS4_HAS_TILELANG
+    if (g_fp8_gemm.bufs_ready && getenv("DS4_FP8_GEMM") != NULL && g_gpu_weights) {
+        void *w_head = ds4_gpu_weights_find(g_gpu_weights, "head.weight");
+        int head_dtype = -1;
+        for (int i = 0; i < g_gpu_weights->n_tensors; i++) {
+            if (strcmp(g_gpu_weights->keys[i], "head.weight") == 0) {
+                head_dtype = g_gpu_weights->tensors[i].dtype;
+                break;
+            }
+        }
+        if (w_head && head_dtype == DS4_DTYPE_FP8_E4M3) {
+            void *w_head_s = ds4_gpu_weights_find(g_gpu_weights, "head.weight.scale");
+            if (!w_head_s) w_head_s = ds4_gpu_weights_find(g_gpu_weights, "head.scale");
+            if (w_head_s &&
+                ds4_fp8_gemm_matvec(&g_fp8_gemm, logits, scratch->output_norm, 4096, 129280, w_head, w_head_s, g_tl_kernels->fp8_gemm_output_head)) {
+                return;
+            }
+        }
+    }
+#endif
     matvec_q8_0_decode_scratch(logits, model, weights->output, scratch->output_norm, scratch);
 }
 
@@ -9715,7 +10016,7 @@ static void metal_graph_trace_layer_stages(
                               shared_xscale);
     swiglu(cpu_shared_mid, cpu_shared_gate, cpu_shared_up, shared_dim);
     matvec_q8_0(cpu_shared, model, layer->ffn_down_shexp, cpu_shared_mid);
-    layer_routed_moe_one_prealloc(cpu_routed,
+    layer_routed_moe_one_prealloc_dispatch(cpu_routed,
                                   model,
                                   layer,
                                   cpu_ffn_norm,
@@ -9939,7 +10240,7 @@ static int metal_graph_decode_test(
                           cpu_after_attn_hc, cpu_ffn_cur, cpu_ffn_post, cpu_ffn_comb);
     rms_norm_weight(cpu_ffn_norm, cpu_ffn_cur, tensor_data(model, layer->ffn_norm), DS4_N_EMBD, DS4_RMS_EPS);
     layer_shared_ffn_one(cpu_shared, model, layer, cpu_ffn_norm);
-    layer_routed_moe_one_prealloc(cpu_routed,
+    layer_routed_moe_one_prealloc_dispatch(cpu_routed,
                                   model,
                                   layer,
                                   cpu_ffn_norm,
@@ -13541,6 +13842,22 @@ struct ds4_engine {
     bool quality;
     bool metal_ready;
     bool mtp_ready;
+#ifdef DS4_HAS_TILELANG
+    ds4_tl_kernels tl_kernels;
+    bool tl_kernels_loaded;
+#endif
+#ifdef DS4_HAS_EXPERT_GPU
+    ds4_expert_gpu_ctx expert_gpu;
+    bool expert_gpu_loaded;
+#endif
+#ifdef DS4_HAS_GPU_WEIGHTS
+    ds4_gpu_weights_ctx gpu_weights;
+    bool gpu_weights_loaded;
+#endif
+#ifdef DS4_HAS_EXPERT_FP4
+    ds4_expert_official_ctx expert_official;
+    bool expert_official_loaded;
+#endif
 };
 
 static void utf8_put(char **p, uint32_t cp) {
@@ -14478,7 +14795,9 @@ static int generate_raw_swa_cpu(
         int token = sample_argmax(logits, DS4_N_VOCAB);
         if (token == vocab->eos_id) break;
 
+        ds4_alloc_guard_end();
         if (emit) emit(emit_ud, token);
+        ds4_alloc_guard_begin("CPU token generation");
         n_generated++;
 
         if (i == n_predict - 1 || pos + 1 >= ctx_size) {
@@ -14683,7 +15002,9 @@ ds4_context_memory ds4_context_memory_estimate(ds4_backend backend, int ctx_size
  */
 
 const char *ds4_backend_name(ds4_backend backend) {
-    return backend == DS4_BACKEND_METAL ? "metal" : "cpu";
+    if (backend == DS4_BACKEND_METAL) return "metal";
+    if (backend == DS4_BACKEND_TILELANG) return "tilelang";
+    return "cpu";
 }
 
 bool ds4_think_mode_enabled(ds4_think_mode mode) {
@@ -15748,6 +16069,120 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
     }
 #endif
 
+#ifdef DS4_HAS_TILELANG
+    if (e->backend == DS4_BACKEND_TILELANG) {
+        e->tl_kernels_loaded = ds4_tl_kernels_load(&e->tl_kernels, "tilelang");
+        if (!e->tl_kernels_loaded) {
+            fprintf(stderr, "ds4: TileLang GPU kernels not found, using CPU fallback\n");
+        }
+    }
+#endif
+#ifdef DS4_HAS_EXPERT_GPU
+    if (e->backend == DS4_BACKEND_TILELANG) {
+        const char *fp4_dir = getenv("DS4_FP4_MODEL_DIR");
+        bool skip_expert_gpu = (fp4_dir && fp4_dir[0] && e->tl_kernels.fp4_gemm_expert_gate);
+        if (!skip_expert_gpu) {
+            int cache_slots = DS4_EXPERT_GPU_DEFAULT_SLOTS;
+            const char *cache_env = getenv("DS4_EXPERT_CACHE_SLOTS");
+            if (cache_env) cache_slots = atoi(cache_env);
+            e->expert_gpu_loaded = ds4_expert_gpu_init(&e->expert_gpu, cache_slots);
+            if (!e->expert_gpu_loaded) {
+                fprintf(stderr, "ds4: Expert GPU init failed, using CPU fallback for experts\n");
+            }
+            g_expert_gpu = (e->expert_gpu_loaded && getenv("DS4_NO_EXPERT_GPU") == NULL)
+                            ? &e->expert_gpu : NULL;
+            if (g_expert_gpu) fprintf(stderr, "ds4: expert GPU acceleration enabled (cache=%d slots)\n", cache_slots);
+            else fprintf(stderr, "ds4: expert GPU acceleration disabled\n");
+
+        if (g_expert_gpu && getenv("DS4_EXPERT_PRELOAD") != NULL) {
+            fprintf(stderr, "ds4: preloading expert weights to GPU cache...\n");
+            int preloaded = 0;
+            int experts_per_layer = g_expert_gpu->n_cache_slots / DS4_N_LAYER;
+            if (experts_per_layer > 256) experts_per_layer = 256;
+            if (experts_per_layer < 1) experts_per_layer = 1;
+            for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+                const ds4_layer_weights *lw = &e->weights.layer[il];
+                for (int ei = 0; ei < experts_per_layer; ei++) {
+                    if (preloaded >= g_expert_gpu->n_cache_slots) goto preload_done;
+                    uint64_t g_in, g_out, g_rb;
+                    const uint8_t *gate = tensor_expert_bytes(&e->model, lw->ffn_gate_exps, ei, &g_in, &g_out, &g_rb);
+                    uint64_t u_in, u_out, u_rb;
+                    const uint8_t *up = tensor_expert_bytes(&e->model, lw->ffn_up_exps, ei, &u_in, &u_out, &u_rb);
+                    uint64_t d_in, d_out, d_rb;
+                    const uint8_t *down = tensor_expert_bytes(&e->model, lw->ffn_down_exps, ei, &d_in, &d_out, &d_rb);
+                    ds4_expert_iq2_xxs_pair_dot_cached(g_expert_gpu, NULL, NULL,
+                                                         gate, up, g_rb, u_rb,
+                                                         (int)(g_in / 256), (int)g_out,
+                                                         (int)il, ei);
+                    ds4_expert_q2_k_dot_cached(g_expert_gpu, NULL, down,
+                                                d_rb, (int)(d_in / 256), (int)d_out,
+                                                (int)il, ei);
+                    preloaded++;
+                }
+            }
+            preload_done:
+            fprintf(stderr, "ds4: preloaded %d experts to GPU cache (%d per layer)\n", preloaded, experts_per_layer);
+        }
+        } else {
+            fprintf(stderr, "ds4: skipping expert GPU init (FP4 GEMM path will be used)\n");
+            g_expert_gpu = NULL;
+        }
+    }
+#endif
+#ifdef DS4_HAS_GPU_WEIGHTS
+    if (e->backend == DS4_BACKEND_TILELANG) {
+        const char *fp8_path = getenv("DS4_FP8_WEIGHTS");
+        if (fp8_path && fp8_path[0]) {
+            e->gpu_weights_loaded = ds4_gpu_weights_load(&e->gpu_weights, fp8_path);
+            if (e->gpu_weights_loaded) {
+                ds4_gpu_weights_summary(&e->gpu_weights);
+            } else {
+                fprintf(stderr, "ds4: FP8 weight loading failed, continuing without GPU weights\n");
+            }
+        }
+        g_gpu_weights = e->gpu_weights_loaded ? &e->gpu_weights : NULL;
+    }
+#endif
+#ifdef DS4_HAS_EXPERT_FP4
+    if (e->backend == DS4_BACKEND_TILELANG) {
+        const char *fp4_model_dir = getenv("DS4_FP4_MODEL_DIR");
+        if (fp4_model_dir && fp4_model_dir[0] && e->tl_kernels.fp4_gemm_expert_gate) {
+            fprintf(stderr, "ds4: initializing expert FP4 GEMM module from %s...\n", fp4_model_dir);
+            e->expert_official_loaded = ds4_expert_official_init(
+                &e->expert_official, fp4_model_dir,
+                (void *)e->tl_kernels.fp4_gemm_expert_gate,
+                (void *)e->tl_kernels.fp4_gemm_expert_up,
+                (void *)e->tl_kernels.fp4_gemm_expert_down,
+                (void *)e->tl_kernels.act_quant);
+            if (!e->expert_official_loaded) {
+                fprintf(stderr, "ds4: Expert FP4 GEMM init failed, using CPU/IQ2 fallback\n");
+            }
+        }
+        g_expert_official = e->expert_official_loaded ? &e->expert_official : NULL;
+        if (g_expert_official) {
+            if (e->expert_gpu_loaded) {
+                ds4_expert_gpu_cleanup(&e->expert_gpu);
+                e->expert_gpu_loaded = false;
+            }
+            g_expert_gpu = NULL;
+            fprintf(stderr, "ds4: expert FP4 GEMM GPU path enabled\n");
+        }
+    }
+#endif
+#ifdef DS4_HAS_TILELANG
+    if (e->backend == DS4_BACKEND_TILELANG && e->tl_kernels_loaded) {
+        g_tl_kernels = &e->tl_kernels;
+        if (g_gpu_weights && g_tl_kernels->act_quant && g_tl_kernels->fp8_gemm_q_b) {
+            ds4_fp8_gemm_init(&g_fp8_gemm, g_tl_kernels->act_quant);
+        }
+#ifdef DS4_HAS_SPARSE_ATTN
+        if (g_tl_kernels->sparse_attn) {
+            ds4_sparse_attn_init(&g_sparse_attn, DS4_N_LAYER, (void *)g_tl_kernels->sparse_attn);
+        }
+#endif
+    }
+#endif
+
     *out = e;
     return 0;
 }
@@ -15758,6 +16193,26 @@ void ds4_engine_summary(ds4_engine *e) {
 
 void ds4_engine_close(ds4_engine *e) {
     if (!e) return;
+#ifdef DS4_HAS_TILELANG
+    if (e->tl_kernels_loaded) ds4_tl_kernels_unload(&e->tl_kernels);
+#endif
+#ifdef DS4_HAS_EXPERT_GPU
+    if (e->expert_gpu_loaded) {
+        ds4_expert_cache_stats(&e->expert_gpu);
+        ds4_expert_gpu_cleanup(&e->expert_gpu);
+    }
+#endif
+#ifdef DS4_HAS_GPU_WEIGHTS
+    if (e->gpu_weights_loaded) {
+        ds4_gpu_weights_summary(&e->gpu_weights);
+        ds4_gpu_weights_cleanup(&e->gpu_weights);
+    }
+#endif
+#ifdef DS4_HAS_EXPERT_FP4
+    if (e->expert_official_loaded) {
+        ds4_expert_official_cleanup(&e->expert_official);
+    }
+#endif
     weights_free(&e->weights);
     vocab_free(&e->vocab);
     ds4_threads_shutdown();

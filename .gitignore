@@ -10,3 +10,11 @@
 *.dSYM/
 /misc/
 .*.swp
+.DS_Store
+.ds4_expert_cache_idx
+=0.1.9
+/test_gpu_weights
+*.so
+*.pyc
+__pycache__/
+fp8_weights/

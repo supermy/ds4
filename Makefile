@@ -1,24 +1,34 @@
 CC ?= cc
 CFLAGS ?= -O3 -ffast-math -mcpu=native -Wall -Wextra -std=c99
 OBJCFLAGS ?= -O3 -ffast-math -mcpu=native -Wall -Wextra -fobjc-arc
+NVCC ?= nvcc
+NVCCFLAGS ?= -O3 -arch=native -Xcompiler -fPIC
 
 LDLIBS ?= -lm -pthread
 UNAME_S := $(shell uname -s)
 NATIVE_LDLIBS := $(LDLIBS)
 METAL_SRCS := $(wildcard metal/*.metal)
+HAS_NVCC := $(shell which nvcc 2>/dev/null)
 
 ifeq ($(UNAME_S),Darwin)
 METAL_LDLIBS := $(LDLIBS) -framework Foundation -framework Metal
 CORE_OBJS = ds4.o ds4_metal.o
 NATIVE_CORE_OBJS = ds4_native.o
 else
-CFLAGS += -DDS4_NO_METAL
-CORE_OBJS = ds4.o
+CFLAGS += -DDS4_NO_METAL -DDS4_HAS_TILELANG -D_POSIX_C_SOURCE=200809L
+CORE_OBJS = ds4.o ds4_tl_kernels.o
 NATIVE_CORE_OBJS = ds4_native.o
 METAL_LDLIBS := $(LDLIBS)
+TL_LDLIBS = -lm -pthread -ldl
+ifdef HAS_NVCC
+CFLAGS += -DDS4_HAS_EXPERT_GPU -DDS4_HAS_GPU_WEIGHTS -DDS4_HAS_EXPERT_FP4 -DDS4_HAS_SPARSE_ATTN
+CORE_OBJS += ds4_expert_gpu.o ds4_gpu_weights.o ds4_expert_fp4_gpu.o ds4_sparse_attn_gpu.o
+CUDA_PREFIX ?= /usr/local/cuda
+TL_LDLIBS += -L$(CUDA_PREFIX)/lib64 -lcudart -lstdc++ -lcublas -ljson-c
+endif
 endif
 
-.PHONY: all clean test
+.PHONY: all clean test tl-kernels
 
 all: ds4 ds4-server
 
@@ -33,10 +43,10 @@ ds4_native: ds4_cli_native.o linenoise.o $(NATIVE_CORE_OBJS)
 	$(CC) $(CFLAGS) -o $@ ds4_cli_native.o linenoise.o $(NATIVE_CORE_OBJS) $(NATIVE_LDLIBS)
 else
 ds4: ds4_cli.o linenoise.o $(CORE_OBJS)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CFLAGS) -o $@ $^ $(TL_LDLIBS)
 
 ds4-server: ds4_server.o $(CORE_OBJS)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CFLAGS) -o $@ $^ $(TL_LDLIBS)
 
 ds4_native: ds4_cli_native.o linenoise.o $(NATIVE_CORE_OBJS)
 	$(CC) $(CFLAGS) -o $@ ds4_cli_native.o linenoise.o $(NATIVE_CORE_OBJS) $(LDLIBS)
@@ -44,6 +54,21 @@ endif
 
 ds4.o: ds4.c ds4.h ds4_metal.h
 	$(CC) $(CFLAGS) -c -o $@ ds4.c
+
+ds4_tl_kernels.o: ds4_tl_kernels.c ds4_tl_kernels.h
+	$(CC) $(CFLAGS) -c -o $@ ds4_tl_kernels.c
+
+ds4_expert_gpu.o: ds4_expert_gpu.cu ds4_expert_gpu.h
+	$(NVCC) $(NVCCFLAGS) -c -o $@ $<
+
+ds4_gpu_weights.o: ds4_gpu_weights.cu ds4_gpu_weights.h
+	$(NVCC) $(NVCCFLAGS) -c -o $@ $<
+
+ds4_expert_fp4_gpu.o: ds4_expert_fp4_gpu.cu ds4_expert_fp4_gpu.h
+	$(NVCC) $(NVCCFLAGS) -c -o $@ $<
+
+ds4_sparse_attn_gpu.o: ds4_sparse_attn_gpu.cu ds4_sparse_attn_gpu.h
+	$(NVCC) $(NVCCFLAGS) -c -o $@ $<
 
 ds4_cli.o: ds4_cli.c ds4.h linenoise.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_cli.c
@@ -71,6 +96,9 @@ ds4_test: ds4_test.o $(CORE_OBJS)
 
 test: ds4_test
 	./ds4_test
+
+tl-kernels:
+	python3 tilelang/compile_kernels.py all
 
 clean:
 	rm -f ds4 ds4-server ds4_native ds4_server_test ds4_test *.o

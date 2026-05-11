@@ -17,6 +17,7 @@
 typedef enum {
     DS4_BACKEND_METAL,
     DS4_BACKEND_CPU,
+    DS4_BACKEND_TILELANG,
 } ds4_backend;
 
 typedef enum {

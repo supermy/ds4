@@ -91,8 +91,10 @@ static void usage(FILE *fp) {
         "      Use the Metal graph backend. This is the normal fast path and the default.\n"
         "  --cpu\n"
         "      Use the CPU reference/debug backend. Not recommended for normal inference.\n"
+        "  --tilelang\n"
+        "      Use the TileLang backend (CUDA GPU, falls back to CPU compute).\n"
         "  --backend NAME\n"
-        "      Select backend explicitly: metal or cpu. Default: metal\n"
+        "      Select backend explicitly: metal, cpu, or tilelang. Default: metal\n"
         "  -t, --threads N\n"
         "      CPU helper threads for host-side or reference work.\n"
         "  --quality\n"
@@ -203,8 +205,9 @@ static float parse_float_range(const char *s, const char *opt, float min, float 
 static ds4_backend parse_backend(const char *s) {
     if (!strcmp(s, "metal")) return DS4_BACKEND_METAL;
     if (!strcmp(s, "cpu")) return DS4_BACKEND_CPU;
+    if (!strcmp(s, "tilelang")) return DS4_BACKEND_TILELANG;
     fprintf(stderr, "ds4: invalid backend: %s\n", s);
-    fprintf(stderr, "ds4: valid backends are: metal, cpu\n");
+    fprintf(stderr, "ds4: valid backends are: metal, cpu, tilelang\n");
     exit(2);
 }
 
@@ -1217,6 +1220,8 @@ static cli_config parse_options(int argc, char **argv) {
             c.engine.backend = parse_backend(need_arg(&i, argc, argv, arg));
         } else if (!strcmp(arg, "--cpu")) {
             c.engine.backend = DS4_BACKEND_CPU;
+        } else if (!strcmp(arg, "--tilelang")) {
+            c.engine.backend = DS4_BACKEND_TILELANG;
         } else if (!strcmp(arg, "--metal")) {
             c.engine.backend = DS4_BACKEND_METAL;
         } else if (!strcmp(arg, "--dump-tokens")) {
@@ -1266,6 +1271,10 @@ static cli_config parse_options(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     cli_config cfg = parse_options(argc, argv);
+    if (cfg.engine.backend == DS4_BACKEND_TILELANG && cfg.gen.temperature > 0.0f) {
+        fprintf(stderr, "ds4: note: tilelang backend uses argmax (session sampling not yet available)\n");
+        cfg.gen.temperature = 0.0f;
+    }
     if (!cfg.inspect) {
         log_context_memory(cfg.engine.backend, cfg.gen.ctx_size);
         cli_warn_think_max_downgraded(&cfg.gen, "--think-max");
@@ -1279,7 +1288,12 @@ int main(int argc, char **argv) {
     if (cfg.inspect) {
         ds4_engine_summary(engine);
     } else if (cfg.gen.prompt == NULL) {
-        rc = run_repl(engine, &cfg);
+        if (cfg.engine.backend == DS4_BACKEND_TILELANG) {
+            fprintf(stderr, "ds4: interactive mode requires the Metal session backend; use -p for one-shot generation\n");
+            rc = 1;
+        } else {
+            rc = run_repl(engine, &cfg);
+        }
     } else {
         rc = run_generation(engine, &cfg);
     }
